@@ -235,33 +235,42 @@ export async function persistTurn(
     .single();
   if (assistantError) throw assistantError;
 
+  const writes: PromiseLike<unknown>[] = [
+    supabase.from("retrieval_logs").insert({
+      conversation_id: params.conversationId,
+      message_id: assistantMessage.id,
+      knowledge_base_id: params.knowledgeBaseId,
+      workspace_id: params.workspaceId,
+      raw_query: params.retrievalLog.rawQuery,
+      rewritten_query: params.retrievalLog.rewrittenQuery,
+      retrieved: params.retrievalLog.retrieved,
+      model: params.retrievalLog.model,
+      latency_ms: params.latencyMs,
+    }),
+    supabase
+      .from("conversations")
+      .update({ updated_at: new Date().toISOString() })
+      .eq("id", params.conversationId),
+  ];
+
   if (params.citations.length > 0) {
-    await supabase.from("citations").insert(
-      params.citations.map((c) => ({
-        message_id: assistantMessage.id,
-        chunk_id: c.chunkId,
-        document_id: c.documentId,
-        source_label: c.sourceId,
-        excerpt: c.excerpt,
-        score: c.score,
-      })),
+    writes.push(
+      supabase.from("citations").insert(
+        params.citations.map((c) => ({
+          message_id: assistantMessage.id,
+          chunk_id: c.chunkId,
+          document_id: c.documentId,
+          source_label: c.sourceId,
+          excerpt: c.excerpt,
+          score: c.score,
+        })),
+      ),
     );
   }
 
-  await supabase.from("retrieval_logs").insert({
-    conversation_id: params.conversationId,
-    message_id: assistantMessage.id,
-    knowledge_base_id: params.knowledgeBaseId,
-    workspace_id: params.workspaceId,
-    raw_query: params.retrievalLog.rawQuery,
-    rewritten_query: params.retrievalLog.rewrittenQuery,
-    retrieved: params.retrievalLog.retrieved,
-    model: params.retrievalLog.model,
-    latency_ms: params.latencyMs,
-  });
-
-  await supabase
-    .from("conversations")
-    .update({ updated_at: new Date().toISOString() })
-    .eq("id", params.conversationId);
+  const results = await Promise.all(writes);
+  for (const result of results) {
+    const error = (result as { error?: { message?: string } | null }).error;
+    if (error) throw error;
+  }
 }
