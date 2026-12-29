@@ -36,6 +36,24 @@ async function main() {
       );
     `);
 
+    // Keep the ledger off the Data API even before 0013 has been applied.
+    // The runner connects as the database owner, so RLS does not block it.
+    await client.query(`
+      alter table public.schema_migrations enable row level security;
+    `);
+    await client.query(`
+      do $$
+      begin
+        if exists (select 1 from pg_roles where rolname = 'anon') then
+          execute 'revoke all on table public.schema_migrations from anon';
+        end if;
+        if exists (select 1 from pg_roles where rolname = 'authenticated') then
+          execute 'revoke all on table public.schema_migrations from authenticated';
+        end if;
+        execute 'revoke all on table public.schema_migrations from public';
+      end $$;
+    `);
+
     const { rows: appliedRows } = await client.query<{ filename: string }>(
       "select filename from public.schema_migrations",
     );
