@@ -1,6 +1,6 @@
 import "server-only";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { buildIndexText, embedImage, embedText } from "@/lib/gemini/embeddings";
+import { buildIndexText, embedImage, embedTextBatch } from "@/lib/gemini/embeddings";
 import { upsertChunks } from "@/lib/qdrant/upsert";
 import { chunkPdfPages, chunkText, DEFAULT_CHUNKER_CONFIG } from "./chunker";
 import { extractDocx } from "./docx";
@@ -14,7 +14,9 @@ import { getVideoDurationSeconds } from "./video-duration";
 import { validateSegments, type ValidatedSegment } from "./video-validate";
 
 const PDF_PAGES_PER_BATCH = 10;
-const EMBEDDING_BATCH_SIZE = 10;
+const EMBEDDING_BATCH_SIZE = 16;
+const EMBEDDING_CONCURRENCY = 4;
+const CHUNK_UPDATE_CONCURRENCY = 8;
 const LOCK_STALE_MS = 6 * 60 * 1000;
 const EMBEDDING_MODEL = "gemini-embedding-2";
 const EMBEDDING_DIMENSIONS = 1536;
@@ -510,25 +512,47 @@ async function runEmbedding(
   // Loaded lazily, at most once per batch: only a chunk with
   // vector_kind: "image" needs the raw (transcoded) image bytes.
   let transcodedImage: { buffer: Buffer; mimeType: string } | null = null;
+  const vectorsByChunkId = new Map<string, number[]>();
 
-  for (const chunk of chunkRows) {
-    let vector: number[];
+  const textChunks = chunkRows.filter((chunk) => chunk.vector_kind !== "image");
+  const imageChunks = chunkRows.filter((chunk) => chunk.vector_kind === "image");
 
-    if (chunk.vector_kind === "image") {
-      if (!transcodedImage) {
-        const buffer = await downloadOriginal(supabase, document);
-        transcodedImage = await transcodeToPngIfNeeded(buffer, document.mime_type);
-      }
-      vector = await embedImage(transcodedImage.buffer, transcodedImage.mimeType);
-    } else {
-      const indexText = buildIndexText({
+  // embedTextBatch already exists with a bounded worker pool; the previous
+  // per-chunk await made a 16-chunk batch 16 serial Gemini round trips.
+  const textVectors = await embedTextBatch(
+    textChunks.map((chunk) =>
+      buildIndexText({
         documentName: document.name,
         sectionPath: chunk.section_path,
         content: chunk.content,
-      });
-      vector = await embedText(indexText);
+      }),
+    ),
+    EMBEDDING_CONCURRENCY,
+  );
+  textChunks.forEach((chunk, index) => {
+    const vector = textVectors[index];
+    if (!vector) {
+      throw new Error(`Embedding batch returned no vector for chunk ${chunk.id}`);
     }
+    vectorsByChunkId.set(chunk.id as string, vector);
+  });
 
+  for (const chunk of imageChunks) {
+    if (!transcodedImage) {
+      const buffer = await downloadOriginal(supabase, document);
+      transcodedImage = await transcodeToPngIfNeeded(buffer, document.mime_type);
+    }
+    vectorsByChunkId.set(
+      chunk.id as string,
+      await embedImage(transcodedImage.buffer, transcodedImage.mimeType),
+    );
+  }
+
+  await mapPool(chunkRows, CHUNK_UPDATE_CONCURRENCY, async (chunk) => {
+    const vector = vectorsByChunkId.get(chunk.id as string);
+    if (!vector) {
+      throw new Error(`Missing embedding for chunk ${chunk.id}`);
+    }
     // Merge, never overwrite: chunks.metadata also carries the
     // suspicious-content flag set at CHUNKING (and, for images, the vision
     // analysis) — this is the transient scratch slot for the embedding
@@ -544,7 +568,7 @@ async function runEmbedding(
       })
       .eq("id", chunk.id);
     if (updateError) throw updateError;
-  }
+  });
 
   const newEmbeddedThrough = embeddedThrough + chunkRows.length;
 
@@ -601,18 +625,19 @@ async function runIndexing(
 
   await upsertChunks(points);
 
-  for (const point of points) {
+  await mapPool(points, CHUNK_UPDATE_CONCURRENCY, async (point) => {
     // Clears the transient `vector` scratch field but preserves everything
     // else (e.g. the suspicious-content flag, image vision analysis) —
     // see the matching comment in runEmbedding.
-    await supabase
+    const { error: updateError } = await supabase
       .from("chunks")
       .update({
         qdrant_point_id: point.chunkId,
         metadata: remainingMetadataByChunkId.get(point.chunkId) ?? {},
       })
       .eq("id", point.chunkId);
-  }
+    if (updateError) throw updateError;
+  });
 
   const { count } = await supabase
     .from("chunks")
@@ -637,6 +662,29 @@ async function runIndexing(
     progress: { current: count ?? points.length, total: count ?? points.length, unit: "chunks" },
     done: true,
   };
+}
+
+async function mapPool<T>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+
+  let nextIndex = 0;
+
+  async function runWorker() {
+    while (true) {
+      const currentIndex = nextIndex++;
+      if (currentIndex >= items.length) return;
+      const item = items[currentIndex];
+      if (item === undefined) continue;
+      await worker(item);
+    }
+  }
+
+  const workerCount = Math.min(concurrency, items.length);
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 }
 
 async function logRun(
